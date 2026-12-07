@@ -336,32 +336,32 @@ async function enc(pk,o){const k=await shared(pk),iv=crypto.getRandomValues(new 
 async function dec(pk,s){const k=await shared(pk),u=ub(s);return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:u.slice(0,12)},k,u.slice(12))))}
 
 
-/* ---------- online without Claude: PeerJS star (host relays presence) ---------- */
+/* ---------- online without Claude: MQTT relay over WebSocket (works across any network) ---------- */
 let NET='claude';
-function loadPeer(){return window.Peer?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';s.onload=ok;s.onerror=()=>no(new Error('load'));document.head.append(s)})}
-function peerNet(){return {join:async(name,create)=>{
- await loadPeer();const hostId='bacay3cay-'+name.replace(/^bacay-/,'');
- let mine={},list=[],hs=[],selfId='',dead=false;const conns=new Map(),pres=new Map();
+function loadMqtt(){return window.mqtt?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js';s.onload=ok;s.onerror=()=>no(new Error('load'));document.head.append(s)})}
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+function mqttNet(){return {join:async(name)=>{
+ await loadMqtt();
+ const room=name.replace(/^bacay-/,''),base='bacay3cay-v2/'+room+'/p/',cid='c'+Math.random().toString(36).slice(2,12),myTopic=base+cid;
+ let cl=null,err=null;
+ for(const url of BROKERS){try{cl=await new Promise((ok,no)=>{const c=mqtt.connect(url,{clientId:cid,clean:true,keepalive:20,reconnectPeriod:2000,connectTimeout:7000,will:{topic:myTopic,payload:'',retain:true,qos:1}});const t=setTimeout(()=>{c.end(true);no(new Error('timeout'))},8000);c.once('connect',()=>{clearTimeout(t);ok(c)});c.once('error',e=>{clearTimeout(t);c.end(true);no(e)})});break}catch(e){err=e}}
+ if(!cl)throw err||new Error('noconn');
+ let mine={},dead=false,hs=[],pend=null;const others=new Map(),seenAt=new Map();
  const fire=()=>setTimeout(()=>{if(dead)return;const ps=api.peers();hs.forEach(h=>{try{h({peers:ps,joined:[],left:[],updated:[]})}catch(e){console.error(e)}})},0);
- const opened=p=>new Promise((ok,no)=>{const t=setTimeout(()=>no(new Error('timeout')),12000);p.on('open',id=>{clearTimeout(t);ok(id)});p.on('error',e=>{clearTimeout(t);no(e)})});
- let peer,hostConn=null;
- const bcast=()=>{const l=[[hostId,mine],...pres];for(const c of conns.values()){try{c.send({t:'l',l})}catch(e){}}};
- if(create){
-  peer=new Peer(hostId);selfId=await opened(peer);
-  peer.on('connection',c=>{c.on('open',()=>{conns.set(c.peer,c);bcast()});c.on('data',d=>{if(d&&d.t==='p'&&d.pr&&typeof d.pr==='object'){pres.set(c.peer,d.pr);bcast();fire()}});const gone=()=>{conns.delete(c.peer);pres.delete(c.peer);bcast();fire()};c.on('close',gone);c.on('error',gone)});
- }else{
-  peer=new Peer();selfId=await opened(peer);
-  hostConn=peer.connect(hostId,{reliable:true});
-  await new Promise((ok,no)=>{const t=setTimeout(()=>no(new Error('noroom')),10000);hostConn.on('open',()=>{clearTimeout(t);ok()});peer.on('error',e=>{clearTimeout(t);no(e)})});
-  hostConn.on('data',d=>{if(d&&d.t==='l'&&Array.isArray(d.l)){list=d.l.filter(x=>Array.isArray(x)&&x[0]!==selfId&&x[1]&&typeof x[1]==='object');fire()}});
-  hostConn.on('close',()=>{if(!dead){toast('Chủ phòng đã rời đi — phòng đã đóng');leave()}});
- }
+ const pub=()=>{pend=null;if(!dead)try{cl.publish(myTopic,JSON.stringify(mine),{retain:true,qos:0})}catch(e){}};
+ cl.on('message',(topic,buf)=>{const id=topic.slice(base.length);if(!id||id===cid||id.includes('/'))return;const s=buf.toString();
+  if(!s){others.delete(id);seenAt.delete(id)}else{try{const o=JSON.parse(s);if(!o||typeof o!=='object'||Array.isArray(o))return;others.set(id,o);seenAt.set(id,Date.now())}catch(e){return}}fire()});
+ cl.on('connect',()=>{if(!dead)pub()});
+ await new Promise(ok=>cl.subscribe(base+'+',{qos:0},()=>ok()));
+ const hb=setInterval(()=>{if(dead)return;pub();const t=Date.now();let ch=false;for(const [id,at] of seenAt)if(t-at>50000){seenAt.delete(id);others.delete(id);ch=true}if(ch)fire()},15000);
+ const bye=()=>{try{cl.publish(myTopic,'',{retain:true,qos:1})}catch(e){}};
+ window.addEventListener('pagehide',bye);
  const api={name,
-  presence:async p=>{for(const k in p){if(p[k]===null)delete mine[k];else mine[k]=p[k]}mine=Object.assign({},mine);if(create)bcast();else try{hostConn.send({t:'p',pr:mine})}catch(e){}fire()},
-  peers:()=>[{peer:selfId,presence:mine,sameTab:true,isMe:true,kind:'viewer'},...(create?[...pres]:list).map(([peer,presence])=>({peer,presence,sameTab:false,isMe:false,kind:'viewer'}))],
+  presence:async p=>{const n=Object.assign({},mine);for(const k in p){if(p[k]===null)delete n[k];else n[k]=p[k]}mine=n;if(!pend)pend=setTimeout(pub,50);fire()},
+  peers:()=>[{peer:cid,presence:mine,sameTab:true,isMe:true,kind:'viewer'},...[...others].map(([peer,presence])=>({peer,presence,sameTab:false,isMe:false,kind:'viewer'}))],
   onPeers:h=>{hs.push(h);fire();return()=>{hs=hs.filter(x=>x!==h)}},
-  connected:()=>!dead,
-  leave:async()=>{dead=true;try{peer.destroy()}catch(e){}}};
+  connected:()=>!dead&&cl.connected,
+  leave:async()=>{if(dead)return;dead=true;clearInterval(hb);window.removeEventListener('pagehide',bye);bye();setTimeout(()=>{try{cl.end()}catch(e){}},300)}};
  return api}}}
 /* ---------- state ---------- */
 let me={n:'',av:5},S=null,H=[],isHost=false,myId='me',roomApi=null,R=null,code='',seen={},seq=0,botAt=0,prevS=null,cache=null,joinedAt=0,lastG=null,off=0,peersNow=[],pkMap={},myHand=null,looked=-1,add=0,chatSeen={},lastBc=0,busy=false,snd=true,AC=null,figKey='';
@@ -379,7 +379,7 @@ $('#avg').addEventListener('click',e=>{const b=e.target.closest('[data-av]');if(
 const hc=(location.hash||'').slice(1).toLowerCase();
 if(/^[a-z0-9]{4,8}$/.test(hc)){$('#cd').value=hc;$('#inv').hidden=false;$('#inv').textContent='Bạn được mời vào phòng '+hc+'. Chọn nhân vật, nhập tên rồi bấm “Vào phòng”.';$('#joinrow').hidden=false}
 function readMe(){me.n=($('#nm').value||'').trim().slice(0,14)||(C[me.av].g==='Nữ'?'Người đẹp':'Cao thủ');save()}
-(async()=>{try{if(window.claude&&typeof window.claude.use==='function')roomApi=await window.claude.use('room');else{NET='peer';roomApi=peerNet()}}catch(e){roomApi=null}
+(async()=>{try{if(window.claude&&typeof window.claude.use==='function')roomApi=await window.claude.use('room');else{NET='mqtt';roomApi=mqttNet()}}catch(e){roomApi=null}
  $('#st').textContent=roomApi?'Sẵn sàng chơi online. Bạn bè mở link mời là vào được phòng.':'Chưa kết nối được phòng online. Bạn vẫn chơi với máy được.'})();
 
 /* ---------- engine (host only) ---------- */
@@ -492,7 +492,7 @@ function onPeers(ch){
  }
  drawRp();
 }
-setInterval(()=>{if(!R||isHost||NET==='peer'||Date.now()-joinedAt<4000)return;const ps=R.peers();
+setInterval(()=>{if(!R||isHost||Date.now()-joinedAt<4000)return;const ps=R.peers();
  if(ps.some(p=>!p.sameTab&&p.presence&&p.presence.h===1&&p.presence.g))return;
  const c=ps.filter(p=>p.presence&&typeof p.presence.n==='string').sort((a,b)=>(a.presence.t||0)-(b.presence.t||0));
  if(c[0]&&c[0].sameTab){becomeHost(cache);toast('Bạn đã trở thành chủ phòng')}},1000);
@@ -617,7 +617,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-ui]');if(!
  else if(u==='close')b.closest('.ov').hidden=true;
  else if(u==='leave')leave();
  else if(u==='sound'){snd=!snd;save();sndUi();if(snd)beep(880,.12)}
- else if(u==='copy'){const L=(NET==='peer'?location.origin+location.pathname:LINK)+'#'+code,t=`Vào chơi 3 Cây với mình! ${L}`;try{navigator.clipboard.writeText(t).then(()=>toast('Đã sao chép link mời — gửi cho bạn bè nhé'),()=>toast('Link: '+L))}catch(err){toast('Link: '+L)}}});
+ else if(u==='copy'){const L=(NET!=='claude'?location.origin+location.pathname:LINK)+'#'+code,t=`Vào chơi 3 Cây với mình! ${L}`;try{navigator.clipboard.writeText(t).then(()=>toast('Đã sao chép link mời — gửi cho bạn bè nhé'),()=>toast('Link: '+L))}catch(err){toast('Link: '+L)}}});
 document.querySelectorAll('.ov').forEach(o=>o.addEventListener('click',e=>{if(e.target===o&&o.id!=='lobby')o.hidden=true}));
 document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('#rules,#stats').forEach(o=>o.hidden=true)});
 render();
